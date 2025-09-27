@@ -21,11 +21,26 @@ DOWNLOAD_CONFIG = {
     # 下载超时时间（秒）
     'download_timeout': 300,
     
-    # 并发下载线程数量（默认为5）
+    # 单个文件下载的并发线程数量（默认为5）
     'max_workers': 5,
+    
+    # ZIP批量下载的并发线程数量（默认为3，避免过多并发导致服务器限制）
+    'zip_max_workers': 3,
+    
+    # 是否使用待下载缓存
+    'use_cache': True,
+    
+    # 是否使用ZIP批量下载
+    'use_zip': True,
+    
+    # ZIP批量下载的批次大小
+    'zip_batch_size': 50,
     
     # 自动清理失败记录的间隔（天）
     'cleanup_interval_days': 30,
+    
+    # 自动清理隐藏文件
+    'cleanup_hidden_files': True,
 }
 
 # 日志设置

@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+百度网盘照片批量下载同步程序
+支持增量下载、进度显示、失败重试、多线程下载等功能
+"""
+
+import os
+import json
+import time
+import logging
+import threading
+from datetime import datetime
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from tqdm import tqdm
+import browser_cookie3
+from pybaiduphoto import API
+
+class PhotoSync:
+    def __init__(self, download_dir="photo", log_dir="logs", max_workers=5):
+        """
+        初始化同步程序
+        
+        Args:
+            download_dir: 下载目录
+            log_dir: 日志目录
+            max_workers: 最大线程数
+        """
+        self.download_dir = Path(download_dir)
+        self.log_dir = Path(log_dir)
+        self.max_workers = max_workers
+        
+        # 创建目录
+        self.download_dir.mkdir(exist_ok=True)
+        self.log_dir.mkdir(exist_ok=True)
+        
+        # 设置日志
+        self._setup_logging()
+        
+        # 状态文件路径
+        self.status_file = self.log_dir / "sync_status.json"
+        self.failed_file = self.log_dir / "failed_items.json"
+        
+        # 线程锁，用于保护状态文件的并发写入
+        self.status_lock = threading.Lock()
+        self.failed_lock = threading.Lock()
+        
+        # 加载状态
+        self.sync_status = self._load_status()
+        
+        # 初始化API
+        self.api = self._init_api()
+        
+    def _setup_logging(self):
+        """设置日志系统"""
+        log_file = self.log_dir / f"photo_sync_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.FileHandler(log_file),
+                logging.StreamHandler()
+            ]
+        )
+        self.logger = logging.getLogger(__name__)
+        
+    def _init_api(self):
+        """初始化百度相册API"""
+        try:
+            # 从浏览器获取cookies
+            cookies = browser_cookie3.chrome()
+            api = API(cookies=cookies)
+            self.logger.info("API初始化成功")
+            return api
+        except Exception as e:
+            self.logger.error(f"API初始化失败: {e}")
+            raise
+    
+    def _load_status(self):
+        """加载同步状态"""
+        if self.status_file.exists():
+            try:
+                with open(self.status_file, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+            except Exception as e:
+                self.logger.warning(f"加载状态文件失败: {e}")
+        
+        # 默认状态
+        return {
+            "last_sync_time": None,
+            "downloaded_items": {},
+            "total_downloaded": 0,
+            "last_successful_sync": None
+        }
+    
+    def _save_status(self):
+        """保存同步状态（线程安全）"""
+        with self.status_lock:
+            try:
+                # 创建临时文件，避免写入过程中程序崩溃导致文件损坏
+                temp_file = self.status_file.with_suffix('.tmp')
+                with open(temp_file, 'w', encoding='utf-8') as f:
+                    json.dump(self.sync_status, f, indent=2, ensure_ascii=False)
+                # 原子性替换文件
+                temp_file.replace(self.status_file)
+            except Exception as e:
+                self.logger.error(f"保存状态文件失败: {e}")
+    
+    def _load_failed_items(self):
+        """加载失败的项目"""
+        if self.failed_file.exists():
+            try:
+                with open(self.failed_file, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+            except Exception as e:
+                self.logger.warning(f"加载失败记录文件失败: {e}")
+        return {}
+    
+    def _save_failed_items(self, failed_items):
+        """保存失败的项目（线程安全）"""
+        with self.failed_lock:
+            try:
+                # 创建临时文件，避免写入过程中程序崩溃导致文件损坏
+                temp_file = self.failed_file.with_suffix('.tmp')
+                with open(temp_file, 'w', encoding='utf-8') as f:
+                    json.dump(failed_items, f, indent=2, ensure_ascii=False)
+                # 原子性替换文件
+                temp_file.replace(self.failed_file)
+            except Exception as e:
+                self.logger.error(f"保存失败记录文件失败: {e}")
+    
+    def get_all_photos(self, max_items=-1):
+        """获取所有照片和视频（分页获取，显示进度）"""
+        self.logger.info("开始获取照片列表...")
+        
+        all_items = []
+        cursor = None
+        page = 1
+        total_items = 0
+        
+        while True:
+            try:
+                # 获取当前页数据
+                if cursor:
+                    page_data = self.api.get_self_1page(typeName='Item', cursor=cursor)
+                else:
+                    page_data = self.api.get_self_1page(typeName='Item')
+                
+                items = page_data.get('items', [])
+                total_items += len(items)
+                
+                # 显示当前页信息
+                self.logger.info(f"第 {page} 页获取到 {len(items)} 个项目，累计 {total_items} 个")
+                
+                # 添加到总列表
+                all_items.extend(items)
+                
+                # 检查是否还有下一页
+                if not page_data.get('has_more', False):
+                    self.logger.info(f"照片列表获取完成，共 {page} 页，{total_items} 个项目")
+                    break
+                
+                # 获取下一页游标
+                cursor = page_data.get('cursor')
+                page += 1
+                pbar.update(1)
+                
+                # 检查是否达到最大数量限制
+                if max_items > 0 and total_items >= max_items:
+                    self.logger.info(f"达到最大数量限制 {max_items}，停止获取")
+                    all_items = all_items[:max_items]
+                    break
+                    
+            except Exception as e:
+                self.logger.error(f"获取第 {page} 页照片列表失败: {e}")
+                break
+        
+        self.logger.info(f"成功获取 {len(all_items)} 个媒体文件")
+        return all_items
+    
+    def get_item_info(self, item):
+        """获取项目信息"""
+        try:
+            info = item.info
+            return {
+                'fsid': info.get('fsid'),
+                'path': info.get('path'),
+                'md5': info.get('md5'),
+                'filename': os.path.basename(info.get('path', '')),
+                'size': info.get('size', 0),
+                'create_time': info.get('ctime'),
+                'modify_time': info.get('mtime')
+            }
+        except Exception as e:
+            self.logger.warning(f"获取项目信息失败: {e}")
+            return None
+    
+    def should_download(self, item_info):
+        """判断是否需要下载"""
+        if not item_info:
+            return False
+        
+        item_id = item_info['fsid']
+        
+        # 检查是否已经成功下载
+        if item_id in self.sync_status['downloaded_items']:
+            downloaded_info = self.sync_status['downloaded_items'][item_id]
+            # 检查文件是否存在且大小匹配
+            file_path = self.download_dir / downloaded_info['filename']
+            if file_path.exists() and file_path.stat().st_size == item_info['size']:
+                self.logger.debug(f"文件已存在且完整: {item_info['filename']}")
+                return False
+        
+        # 检查是否为失败重试项目
+        failed_items = self._load_failed_items()
+        if item_id in failed_items:
+            self.logger.info(f"重试下载失败文件: {item_info['filename']}")
+        
+        return True
+    
+    def download_item(self, item, item_info, failed_items):
+        """下载单个项目（线程安全）"""
+        try:
+            # 创建下载目录
+            self.download_dir.mkdir(exist_ok=True)
+            
+            # 下载文件
+            item.download(DirPath=str(self.download_dir))
+            
+            # 验证文件
+            file_path = self.download_dir / item_info['filename']
+            if file_path.exists() and file_path.stat().st_size == item_info['size']:
+                # 记录成功下载（实时保存）
+                with self.status_lock:
+                    self.sync_status['downloaded_items'][item_info['fsid']] = {
+                        'filename': item_info['filename'],
+                        'size': item_info['size'],
+                        'download_time': datetime.now().isoformat(),
+                        'path': item_info['path']
+                    }
+                    self.sync_status['total_downloaded'] += 1
+                
+                # 实时保存状态
+                self._save_status()
+                
+                # 从失败记录中移除
+                if item_info['fsid'] in failed_items:
+                    with self.failed_lock:
+                        if item_info['fsid'] in failed_items:
+                            del failed_items[item_info['fsid']]
+                            self._save_failed_items(failed_items)
+                
+                return True, item_info['filename']
+            else:
+                raise Exception("文件下载不完整")
+                
+        except Exception as e:
+            self.logger.error(f"下载失败 {item_info['filename']}: {e}")
+            
+            # 记录失败（实时保存）
+            with self.failed_lock:
+                failed_items[item_info['fsid']] = {
+                    'filename': item_info['filename'],
+                    'error_time': datetime.now().isoformat(),
+                    'path': item_info['path'],
+                    'error': str(e)
+                }
+                self._save_failed_items(failed_items)
+            
+            return False, item_info['filename']
+    
+    def sync_photos(self, max_items=-1, retry_failed=True):
+        """
+        同步照片（多线程下载）
+        
+        Args:
+            max_items: 最大下载数量，-1表示全部
+            retry_failed: 是否重试失败的下载
+        """
+        self.logger.info("开始照片同步...")
+        
+        # 获取所有照片
+        items = self.get_all_photos(max_items)
+        if not items:
+            self.logger.error("没有获取到照片列表")
+            return
+        
+        # 准备下载列表
+        to_download = []
+        failed_items = self._load_failed_items() if retry_failed else {}
+        
+        # 筛选需要下载的项目
+        for item in items:
+            item_info = self.get_item_info(item)
+            if item_info and self.should_download(item_info):
+                to_download.append((item, item_info))
+        
+        self.logger.info(f"需要下载 {len(to_download)} 个文件")
+        
+        if not to_download:
+            self.logger.info("没有需要下载的新文件")
+            return
+        
+        # 多线程下载
+        success_count = 0
+        failed_count = 0
+        
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            # 提交所有下载任务
+            future_to_item = {
+                executor.submit(self.download_item, item, item_info, failed_items): (item, item_info)
+                for item, item_info in to_download
+            }
+            
+            # 使用进度条显示下载进度
+            with tqdm(total=len(to_download), desc="下载进度") as pbar:
+                for future in as_completed(future_to_item):
+                    item, item_info = future_to_item[future]
+                    try:
+                        success, filename = future.result()
+                        if success:
+                            success_count += 1
+                            pbar.set_postfix({
+                                '成功': success_count,
+                                '失败': failed_count,
+                                '当前文件': filename[:30] + '...' if len(filename) > 30 else filename
+                            })
+                        else:
+                            failed_count += 1
+                            pbar.set_postfix({
+                                '成功': success_count,
+                                '失败': failed_count,
+                                '当前文件': filename[:30] + '...' if len(filename) > 30 else filename
+                            })
+                    except Exception as e:
+                        failed_count += 1
+                        self.logger.error(f"下载任务异常: {e}")
+                    
+                    pbar.update(1)
+        
+        # 更新最终状态
+        self.sync_status['last_sync_time'] = datetime.now().isoformat()
+        if success_count > 0:
+            self.sync_status['last_successful_sync'] = datetime.now().isoformat()
+        
+        # 保存最终状态
+        self._save_status()
+        
+        # 输出结果
+        self.logger.info(f"同步完成! 成功: {success_count}, 失败: {failed_count}")
+        if failed_count > 0:
+            self.logger.warning(f"失败文件列表已保存到: {self.failed_file}")
+    
+    def get_sync_status(self):
+        """获取同步状态"""
+        return {
+            '总下载文件数': self.sync_status['total_downloaded'],
+            '最后同步时间': self.sync_status['last_sync_time'],
+            '最后成功同步': self.sync_status['last_successful_sync'],
+            '已下载文件数': len(self.sync_status['downloaded_items']),
+            '当前线程数': self.max_workers
+        }
+    
+    def cleanup_failed_records(self, older_than_days=30):
+        """清理旧的失败记录"""
+        failed_items = self._load_failed_items()
+        if not failed_items:
+            return
+        
+        cutoff_time = datetime.now().timestamp() - (older_than_days * 24 * 3600)
+        cleaned_count = 0
+        
+        for item_id in list(failed_items.keys()):
+            failed_time = failed_items[item_id].get('error_time')
+            if failed_time:
+                try:
+                    failed_timestamp = datetime.fromisoformat(failed_time).timestamp()
+                    if failed_timestamp < cutoff_time:
+                        del failed_items[item_id]
+                        cleaned_count += 1
+                except:
+                    pass
+        
+        if cleaned_count > 0:
+            self._save_failed_items(failed_items)
+            self.logger.info(f"清理了 {cleaned_count} 条旧的失败记录")
+
+def main():
+    """主函数"""
+    print("百度网盘照片同步程序启动...")
+    
+    try:
+        # 创建同步器实例（默认5个线程）
+        sync = PhotoSync(download_dir="photo", log_dir="logs", max_workers=5)
+        
+        # 显示当前状态
+        status = sync.get_sync_status()
+        print("\n当前同步状态:")
+        for key, value in status.items():
+            print(f"  {key}: {value}")
+        
+        # 开始同步
+        print("\n开始同步照片...")
+        sync.sync_photos(max_items=-1, retry_failed=True)
+        
+        # 显示最终状态
+        final_status = sync.get_sync_status()
+        print("\n同步完成! 最终状态:")
+        for key, value in final_status.items():
+            print(f"  {key}: {value}")
+            
+    except Exception as e:
+        print(f"程序执行出错: {e}")
+        logging.error(f"程序执行出错: {e}")
+
+if __name__ == "__main__":
+    main()

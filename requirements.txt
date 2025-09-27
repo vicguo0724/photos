@@ -1,0 +1,5 @@
+pybaiduphoto
+browser-cookie3
+tqdm
+requests
+pathlib2
